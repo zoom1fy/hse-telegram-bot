@@ -84,6 +84,95 @@ export function hasClasses(day: Day): boolean {
   );
 }
 
+const EXAM_RE = /экзамен|зач[её]т/i;
+const CONSULTATION_RE = /консультац/i;
+
+export function isExam(lesson: Lesson): boolean {
+  return !!lesson.type && EXAM_RE.test(lesson.type);
+}
+
+function isConsultation(lesson: Lesson): boolean {
+  return !!lesson.type && CONSULTATION_RE.test(lesson.type);
+}
+
+export interface ExamEntry {
+  day: Day;
+  lesson: Lesson;
+}
+
+function daysWord(n: number): string {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return 'день';
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return 'дня';
+  return 'дней';
+}
+
+/** «сегодня», «завтра», «через 3 дня» — только для ближайшей недели. */
+function relativeDay(iso: string, todayIso: string): string | null {
+  const diff = Math.round(
+    (Date.parse(`${iso}T00:00:00Z`) - Date.parse(`${todayIso}T00:00:00Z`)) / 86_400_000,
+  );
+  if (diff === 0) return 'сегодня';
+  if (diff === 1) return 'завтра';
+  if (diff === 2) return 'послезавтра';
+  if (diff > 2 && diff <= 7) return `через ${diff} ${daysWord(diff)}`;
+  return null;
+}
+
+export function formatExam(entry: ExamEntry, todayIso: string): string {
+  const { day, lesson } = entry;
+  const iso = day.iso as string;
+  const lines: string[] = [];
+
+  const relative = relativeDay(iso, todayIso);
+  lines.push(`🗓 ${fullDateLabel(iso)}${relative ? ` · ${relative}` : ''}`);
+
+  if (lesson.time) lines.push(`⏰ ${lesson.time}`);
+
+  // У экзамена вид занятий уже понятен из заголовка, у зачёта — показываем.
+  const type = lesson.type && !/^экзамен/i.test(lesson.type.trim()) ? lesson.type : null;
+  if (lesson.subject) lines.push(`📚 ${lesson.subject}${type ? ` · ${type}` : ''}`);
+  else if (type) lines.push(`📚 ${type}`);
+
+  const place = [lesson.location, lesson.room && lesson.room !== '-' ? `ауд. ${lesson.room}` : null]
+    .filter(Boolean)
+    .join(', ');
+  if (place) lines.push(`🚪 ${place}`);
+
+  if (lesson.teacher) {
+    lines.push(
+      lesson.teacher === 'асинхронно' ? '💻 асинхронно' : `👨‍🏫 ${lesson.teacher}`,
+    );
+  }
+
+  const consultation = day.lessons.find(
+    (l) =>
+      isConsultation(l) &&
+      l.time &&
+      (!l.subject || !lesson.subject || l.subject === lesson.subject),
+  );
+  if (consultation) {
+    const room =
+      consultation.room && consultation.room !== '-' ? ` · ауд. ${consultation.room}` : '';
+    lines.push(`🗣 Консультация: ${consultation.time}${room}`);
+  }
+
+  if (lesson.note) lines.push(`🔗 ${lesson.note}`);
+  return lines.join('\n');
+}
+
+/** Текст кнопки: «Предмет · 16.12.2026» (лимит Telegram — 64 символа). */
+export function examButtonLabel(day: Day, lesson: Lesson): string {
+  const iso = day.iso as string;
+  const subject = lesson.subject?.trim() || lesson.type?.trim() || 'Экзамен';
+  const suffix = ` · ${isoRu(iso)}`;
+  const limit = 64 - suffix.length;
+  const short = subject.length > limit ? `${subject.slice(0, limit - 1).trimEnd()}…` : subject;
+  return `${short}${suffix}`;
+}
+
+
 function formatLesson(l: Lesson, index: number): string {
   const lines: string[] = [];
   lines.push(`🕒 Пара ${index} · ${l.time}`);

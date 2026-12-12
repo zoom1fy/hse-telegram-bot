@@ -5,12 +5,19 @@ import { Markup, Telegraf, TelegramError } from 'telegraf';
 import type { Context } from 'telegraf';
 import { buildDayIcs } from '../schedule/ics';
 import { ScheduleService } from '../schedule/schedule.service';
-import { ChangeSet, Day } from '../schedule/schedule.types';
+import { ChangeSet, Day, Lesson } from '../schedule/schedule.types';
 import * as fmt from './formatter';
 import { Store } from './store';
 
 const PAGE_SIZE = 6;
+const EXAMS_PAGE_SIZE = 6;
 type Btn = ReturnType<typeof Markup.button.callback>;
+
+interface ExamItem {
+  day: Day;
+  lesson: Lesson;
+  index: number;
+}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -166,6 +173,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
           { command: 'today', description: 'Сегодня' },
           { command: 'tomorrow', description: 'Завтра' },
           { command: 'week', description: 'Текущая неделя' },
+          { command: 'exams', description: 'Даты экзаменов' },
           { command: 'notifications', description: 'Настройка уведомлений' },
           { command: 'subscribe', description: 'Уведомления об изменениях' },
           { command: 'unsubscribe', description: 'Отключить уведомления' },
@@ -188,6 +196,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       ctx.reply(
         '👋 Привет! Я показываю расписание группы ВПИ 26.\n\n' +
           '📅 Расписание — ближайшие занятия\n' +
+          '📝 Экзамены — даты и время экзаменов\n' +
           '🔔 Уведомления — подписка на изменения\n' +
           'ℹ️ Помощь — список команд',
         this.mainKeyboard(),
@@ -201,6 +210,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
           '/today — сегодня\n' +
           '/tomorrow — завтра\n' +
           '/week — текущая неделя\n' +
+          '/exams — даты и время экзаменов\n' +
           '/notifications — настройка уведомлений\n' +
           '/subscribe — включить уведомления\n' +
           '/unsubscribe — отключить уведомления',
@@ -223,6 +233,11 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       return ctx.reply(view.text, view.keyboard);
     });
 
+    this.bot.hears('📝 Экзамены', (ctx) => {
+      const view = this.exams(0);
+      return ctx.reply(view.text, view.keyboard);
+    });
+
     this.bot.hears('🔔 Уведомления', async (ctx) => {
       const v = await this.renderNotifications(ctx.chat.id);
       return ctx.reply(v.text, v.keyboard);
@@ -235,6 +250,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
           '/today — сегодня\n' +
           '/tomorrow — завтра\n' +
           '/week — текущая неделя\n' +
+          '/exams — даты и время экзаменов\n' +
           '/notifications — настройка уведомлений',
         this.mainKeyboard(),
       );
@@ -250,6 +266,11 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     });
     this.bot.command('week', (ctx) => ctx.reply(this.renderWeek(0), this.weekKeyboard(0)));
 
+    this.bot.command('exams', (ctx) => {
+      const view = this.exams(0);
+      return ctx.reply(view.text, view.keyboard);
+    });
+
     this.bot.command('subscribe', async (ctx) => {
       await this.store.add(ctx.chat.id);
       await ctx.reply('✅ Буду присылать уведомления об изменениях расписания.');
@@ -264,6 +285,41 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       const page = Math.max(0, Number(ctx.match[1]));
       await ctx.answerCbQuery();
       const view = this.menu(page);
+      try {
+        await ctx.editMessageText(view.text, view.keyboard);
+      } catch {
+        await ctx.reply(view.text, view.keyboard);
+      }
+    });
+
+    this.bot.action(/^exam:(\d{4}-\d{2}-\d{2}):(\d+):(-?\d+)$/, async (ctx) => {
+      const iso = ctx.match[1];
+      const index = Number(ctx.match[2]);
+      const page = Math.max(0, Number(ctx.match[3]));
+      const day = this.schedule.getDays().find((d) => d.iso === iso);
+      const lesson = day?.lessons[index];
+
+      if (!day || !lesson || !fmt.isExam(lesson)) {
+        await ctx.answerCbQuery('Экзамен не найден — обнови список', { show_alert: true });
+        return;
+      }
+
+      await ctx.answerCbQuery();
+      const text = `📝 Экзамен\n\n${fmt.formatExam({ day, lesson }, fmt.mskTodayIso())}`;
+      const keyboard = Markup.inlineKeyboard([
+        [Markup.button.callback('◀️ К списку экзаменов', `exams:${page}`)],
+      ]);
+      try {
+        await ctx.editMessageText(text, keyboard);
+      } catch {
+        await ctx.reply(text, keyboard);
+      }
+    });
+
+    this.bot.action(/^exams:(-?\d+)$/, async (ctx) => {
+      const page = Math.max(0, Number(ctx.match[1]));
+      await ctx.answerCbQuery();
+      const view = this.exams(page);
       try {
         await ctx.editMessageText(view.text, view.keyboard);
       } catch {
@@ -372,6 +428,60 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     return this.schedule.getDays().filter((d) => d.iso && d.iso >= today && fmt.hasClasses(d));
   }
 
+  private examEntries(): ExamItem[] {
+    const today = fmt.mskTodayIso();
+    const entries: ExamItem[] = [];
+    for (const day of this.schedule.getDays()) {
+      if (!day.iso || day.iso < today) continue;
+      day.lessons.forEach((lesson, index) => {
+        if (fmt.isExam(lesson)) entries.push({ day, lesson, index });
+      });
+    }
+    entries.sort((a, b) =>
+      `${a.day.iso ?? ''}${a.lesson.time}`.localeCompare(`${b.day.iso ?? ''}${b.lesson.time}`),
+    );
+    return entries;
+  }
+
+  private exams(page: number) {
+    const all = this.examEntries();
+    const start = page * EXAMS_PAGE_SIZE;
+    const items = all.slice(start, start + EXAMS_PAGE_SIZE);
+    const hasMore = start + EXAMS_PAGE_SIZE < all.length;
+
+    if (!items.length && page === 0) {
+      return {
+        text: '📝 Экзаменов в расписании пока нет.',
+        keyboard: Markup.inlineKeyboard([]),
+      };
+    }
+    if (!items.length) {
+      return {
+        text: 'Дальше экзаменов пока нет.',
+        keyboard: Markup.inlineKeyboard([
+          [Markup.button.callback('◀️ Назад', `exams:${page - 1}`)],
+        ]),
+      };
+    }
+
+    const rows: Btn[][] = items.map((item) => [
+      Markup.button.callback(
+        fmt.examButtonLabel(item.day, item.lesson),
+        `exam:${item.day.iso}:${item.index}:${page}`,
+      ),
+    ]);
+
+    const nav: Btn[] = [];
+    if (page > 0) nav.push(Markup.button.callback('◀️', `exams:${page - 1}`));
+    if (hasMore) nav.push(Markup.button.callback('Далее ▶️', `exams:${page + 1}`));
+    if (nav.length) rows.push(nav);
+
+    return {
+      text: '📝 Экзамены\n\nВыбери экзамен:',
+      keyboard: Markup.inlineKeyboard(rows),
+    };
+  }
+
   private menu(page: number) {
     const all = this.upcomingDays();
     const start = page * PAGE_SIZE;
@@ -455,7 +565,10 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   }
 
   private mainKeyboard() {
-    return Markup.keyboard([['📅 Расписание', '🔔 Уведомления'], ['ℹ️ Помощь']]).resize();
+    return Markup.keyboard([
+      ['📅 Расписание', '📝 Экзамены'],
+      ['🔔 Уведомления', 'ℹ️ Помощь'],
+    ]).resize();
   }
 
   private async renderNotifications(chatId: number) {
